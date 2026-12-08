@@ -92,10 +92,13 @@ try_use_renv <- function(force = FALSE) {
   invisible(lines)
 }
 
-renv_check_consent <- function(path, quiet, src_files = NULL) {
+renv_check_consent <- function(path, quiet, src_files = NULL, skip_manage_deps = FALSE) {
   has_consent <- getOption("sandpaper.use_renv")
   if (has_consent) {
-    lib <- manage_deps(path, snapshot = TRUE, quiet = quiet)
+    if (!skip_manage_deps) {
+      cli::cli_alert_info("Checking renv dependencies")
+      lib <- manage_deps(path, snapshot = TRUE, quiet = quiet)
+    }
     if (!quiet) {
       cli::cli_alert_info("Using package cache in {renv::paths$root()}")
     }
@@ -217,6 +220,25 @@ renv_cache_available <- function() {
   }
 }
 
+renv_restore <- function(project, library, lockfile, prompt = FALSE, retry = TRUE, ...) {
+  args <- list(
+    project = project,
+    library = library,
+    lockfile = lockfile,
+    prompt = prompt,
+    ...
+  )
+
+  # renv >= 1.2.4 added built-in retry support for restore()
+  # Keep the older behavior when an older renv is in use
+  # https://github.com/rstudio/renv/issues/1893
+  if (packageVersion("renv") >= "1.2.4") {
+    args$retry <- retry
+  }
+
+  do.call(renv::restore, args)
+}
+
 callr_manage_deps <- function(path, repos, snapshot, lockfile_exists, use_site_libs = FALSE) {
   wd        <- getwd()
   old_repos <- getOption("repos")
@@ -294,17 +316,43 @@ callr_manage_deps <- function(path, repos, snapshot, lockfile_exists, use_site_l
     #nocov end
     hydra <- renv::hydrate(packages = pkgs, library = renv_lib, update = FALSE,
       sources = .libPaths(), project = path, prompt = FALSE)
+
     #nocov start
-    # NOTE: I am not testing this now because this code requires yet another
-    # step to install packages. I will rely on the integration tests to help
-    # me out here.
-    #
     # When we have missing packages, this will help to search for and install
     # missing bioconductor packages, if this is the actual problem.
     if (length(hydra$missing)) {
       pkgs <- vapply(hydra$missing, function(pkg) pkg$package, character(1))
-      cli::cli_alert_warning("Attempting to install missing packages assuming bioc")
-      renv::install(paste0("bioc::", pkgs), library = renv_lib, project = path)
+      if (lockfile_exists) {
+        installed <- utils::installed.packages(lib.loc = renv_lib)[, "Package"]
+        lock <- renv::lockfile_read(renv_lock)
+        missing <- setdiff(names(lock$Packages), installed)
+
+        if (length(missing) > 0) {
+          # try github first for missing packages
+          cli::cli_alert_warning("Attempting to install missing packages [GitHub]")
+          for (pkg_name in missing) {
+            pkg_info <- lock$Packages[[pkg_name]]
+
+            if (!is.null(pkg_info$Source) && pkg_info$Source == "GitHub") {
+              cat("Trying GitHub for:", paste(pkg_name, collapse = ", "), "\n")
+              ref <- sprintf("%s/%s", pkg_info$RemoteUsername, pkg_info$RemoteRepo)
+              rem_ref <- pkg_info$RemoteRef %||% ""
+              if (nzchar(rem_ref)) {
+                ref <- paste0(ref, "@", rem_ref)
+              }
+              renv::install(ref, library = renv_lib, project = path)
+            }
+          }
+
+          # if any packages still missing try bioc for missing packages
+          installed <- utils::installed.packages(lib.loc = renv_lib)[, "Package"]
+          missing <- setdiff(names(lock$Packages), installed)
+          if (length(missing) > 0) {
+            cli::cli_alert_warning("Attempting to install missing packages [BioConductor]")
+            renv::install(paste0("bioc::", missing), library = renv_lib, project = path)
+          }
+        }
+      }
     }
     #nocov end
   }
@@ -312,8 +360,16 @@ callr_manage_deps <- function(path, repos, snapshot, lockfile_exists, use_site_l
   #    recorded.
   if (lockfile_exists) {
     cli::cli_alert("Restoring any dependency versions")
-    res <- renv::restore(project = path, library = renv_lib,
-      lockfile = renv_lock, prompt = FALSE)
+    restore_args <- list(
+      project = path,
+      library = renv_lib,
+      lockfile = renv_lock,
+      prompt = FALSE
+    )
+    if (packageVersion("renv") >= "1.2.4") {
+      restore_args$retry <- TRUE
+    }
+    res <- do.call(renv::restore, restore_args)
   }
   if (snapshot) {
     # 3. Load the current profile, unloading it when we exit
